@@ -315,8 +315,8 @@ dialog .field input { width: 200px; font-size: 18px; }
     <button class="btn" id="seedCopy" type="button">Copiar</button>
     <button class="btn" id="seedRandom" type="button">Semilla nueva</button>
   </div>
-  <h3 style="font-size:20px;margin:14px 0 6px">Ranking compartido (Google Sheets)</h3>
-  <div class="field"><label for="rkUrl">URL de Apps Script</label><input id="rkUrl" type="url" autocomplete="off" placeholder="https://script.google.com/macros/s/…/exec" style="width:100%"></div>
+  <h3 style="font-size:20px;margin:14px 0 6px">Ranking compartido</h3>
+  <div class="field"><label for="rkUrl">URL del ranking</label><input id="rkUrl" type="url" autocomplete="off" placeholder="https://script.google.com/macros/s/…/exec" style="width:100%"></div>
   <div class="row" style="margin:8px 0"><button class="btn" id="rkSave" type="button">Guardar URL</button><button class="btn" id="rkTest" type="button">Probar conexión</button></div>
   <p id="rkState" role="status" style="margin:0 0 12px;font-size:14px;color:var(--muted)"></p>
   <div class="row" style="margin-bottom:8px"><button class="btn" id="runTests" type="button">Ejecutar autopruebas</button></div>
@@ -2074,7 +2074,7 @@ const EX_PLAY = EX_ORDER.slice(0, 8);
 // │ También se puede pegar desde el «Panel docente» sin tocar el código (se guarda en este    │
 // │ navegador). Si se deja vacía, el ranking funciona solo en local.                          │
 // └──────────────────────────────────────────────────────────────────────────────────────────┘
-const RANKING_URL = "";
+const RANKING_URL = "https://enteros-ranking.rfacturapro.workers.dev/";
 
 // Puntos de un reto resuelto: base según intensidad + bonificación por rapidez − errores − ayudas.
 // El tiempo de las animaciones no cuenta; se mide solo el tiempo pensando.
@@ -2090,7 +2090,7 @@ const maxScore = level => Math.round((SCORING.base + SCORING.speedMax) * (1 + (l
 
 const Ranking = {
   url() { return (Store.data.prefs.rankingUrl || RANKING_URL || "").trim(); },
-  shared() { return /^https:\/\/script\.google(usercontent)?\.com\//.test(this.url()); },
+  shared() { return this.url() === RANKING_URL || /^https:\/\/script\.google(usercontent)?\.com\//.test(this.url()); },
   cleanName(s) { return String(s || "").replace(/[^\p{L}\p{N} ._-]/gu, "").replace(/\s+/g, " ").trim().slice(0, 20); },
   localKey: (ex, L) => `${ex}|${L}`,
   localList(ex, L) { return (Store.data.ranking?.[this.localKey(ex, L)] || []).slice(0, 10); },
@@ -2108,7 +2108,7 @@ const Ranking = {
       const r = await fetch(this.url(), { method: "POST", headers: { "Content-Type": "text/plain;charset=utf-8" }, body: JSON.stringify({ action: "add", ...entry }) });
       const j = await r.json();
       return j.ok ? { ok: true, shared: true } : { ok: false, shared: true, error: j.error || "respuesta no válida" };
-    } catch (err) { return { ok: false, shared: true, error: "sin conexión con la hoja de Google" }; }
+    } catch (err) { return { ok: false, shared: true, error: "sin conexión con el ranking" }; }
   },
   async top(ex, L) {
     if (!this.shared()) return { shared: false, list: this.localList(ex, L) };
@@ -2237,17 +2237,17 @@ const App = {
     $("dlgTeacherClose").addEventListener("click", () => $("dlgTeacher").close());
     $("btnRank").addEventListener("click", () => this.showRanking());
     $("dlgRankClose").addEventListener("click", () => $("dlgRank").close());
-    const rkState = () => { $("rkState").textContent = Ranking.shared() ? "Estado: ranking compartido activado." : "Estado: ranking solo local (no hay URL válida de Apps Script)."; };
+    const rkState = () => { $("rkState").textContent = Ranking.shared() ? "Estado: ranking compartido activado." : "Estado: ranking solo local (no hay URL válida del ranking)."; };
     $("btnTeacher").addEventListener("click", () => { $("rkUrl").value = Ranking.url(); rkState(); });
     $("rkSave").addEventListener("click", () => {
       const v = $("rkUrl").value.trim();
-      if (v && !/^https:\/\/script\.google(usercontent)?\.com\/.+\/exec$/.test(v)) { this.toast("La URL debe ser la de la aplicación web de Apps Script y terminar en /exec."); return; }
-      Store.data.prefs.rankingUrl = v; Store.save(); rkState(); this.toast(v ? "Ranking compartido configurado." : "Ranking compartido desactivado.");
+      if (v && v !== RANKING_URL && !/^https:\/\/script\.google(usercontent)?\.com\/.+\/exec$/.test(v)) { this.toast("Usa la URL del Worker de Enteros o una URL de Apps Script terminada en /exec."); return; }
+      Store.data.prefs.rankingUrl = v; Store.save(); rkState(); this.toast(v ? "Ranking compartido configurado." : "Restablecida la URL predeterminada.");
     });
     $("rkTest").addEventListener("click", async () => {
       $("rkState").textContent = "Probando conexión…";
       const t = await Ranking.top("rocas", 1);
-      $("rkState").textContent = t.shared ? "Conexión correcta con la hoja de Google." : "No se pudo conectar: revisa la URL y que la implementación tenga acceso «Cualquier usuario».";
+      $("rkState").textContent = t.shared ? "Conexión correcta con el ranking." : "No se pudo conectar: revisa la URL y que la implementación tenga acceso «Cualquier usuario».";
     });
     $("seedUse").addEventListener("click", () => { const v = parseInt($("seedIn").value, 10); if (Number.isFinite(v) && v >= 0) { this.seedFixed = v; this.toast(`Semilla ${v}: la próxima sesión usará estos retos.`); } else this.toast("La semilla debe ser un número entero positivo."); });
     $("seedRandom").addEventListener("click", () => { this.seedFixed = null; $("seedIn").value = ""; this.toast("Cada sesión usará una semilla nueva."); });
@@ -2549,7 +2549,7 @@ const App = {
     const send = h("button", { type: "button", class: "btn primary" }, "Guardar en el ranking");
     const load = async id => {
       const t = await Ranking.top(S.exId, S.level); listEl.innerHTML = ""; listEl.append(Ranking.table(t.list, id));
-      if (!status.textContent || status.textContent === "Guardando…") status.textContent = t.shared ? "Ranking compartido de la clase." : t.offline ? "No hay conexión con la hoja de Google: se muestra el ranking de este navegador." : "Ranking de este navegador (el docente puede activar el ranking compartido).";
+      if (!status.textContent || status.textContent === "Guardando…") status.textContent = t.shared ? "Ranking compartido de la clase." : t.offline ? "No hay conexión con el ranking: se muestra el ranking de este navegador." : "Ranking de este navegador (el docente puede activar el ranking compartido).";
     };
     send.addEventListener("click", async () => {
       const name = Ranking.cleanName(inp.value);
@@ -2572,7 +2572,7 @@ const App = {
     out.textContent = "Cargando…"; d.showModal();
     const t = await Ranking.top(this.exId, this.level);
     out.innerHTML = "";
-    out.append(Ranking.table(t.list), h("p", { style: "font-size:14px;color:var(--muted)" }, t.shared ? "Ranking compartido de la clase." : t.offline ? "Sin conexión con la hoja de Google: ranking de este navegador." : "Ranking de este navegador."));
+    out.append(Ranking.table(t.list), h("p", { style: "font-size:14px;color:var(--muted)" }, t.shared ? "Ranking compartido de la clase." : t.offline ? "Sin conexión con el ranking: ranking de este navegador." : "Ranking de este navegador."));
   },
 
   // ───────── bucle
