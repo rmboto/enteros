@@ -255,6 +255,7 @@ dialog .field input { width: 200px; font-size: 18px; }
         <div class="levels" id="levels" role="radiogroup" aria-labelledby="lvlTitle"></div>
       </div>
       <div class="lvl-desc" id="lvlDesc" aria-live="polite"></div>
+      <button class="btn" id="resumeRide" type="button" hidden>Continuar partida</button>
       <button class="btn primary" id="btnRide" type="button">Empezar la aventura</button>
       <div class="toggles">
         <label><input type="checkbox" id="optMotion"> Reducir movimiento</label>
@@ -715,9 +716,11 @@ function mulberry32(seed) {
   return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 }
 function makeRng(seed) {
-  const r = mulberry32(seed);
+  let calls = 0;
+  const draw = mulberry32(seed);
+  const r = () => { calls++; return draw(); };
   const rng = {
-    seed, next: r,
+    seed, next: r, calls: () => calls,
     int: (a, b) => a + Math.floor(r() * (b - a + 1)),
     nz: (m) => { let v = 0; while (v === 0) v = rng.int(-m, m); return v; },
     sign: () => r() < 0.5 ? -1 : 1,
@@ -2168,6 +2171,12 @@ const App = {
 
   boot() {
     Store.load();
+    $("resumeRide").hidden = !Store.data.checkpoint;
+    $("resumeRide").onclick = () => this.resumeRide();
+    addEventListener("pagehide", () => this.checkpoint());
+    document.addEventListener("visibilitychange", () => { if (document.hidden) this.checkpoint(); });
+    addEventListener("online", () => this.flushScores());
+    this.flushScores();
     const sysReduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
     this.setReduce(Store.data.prefs.reduce ?? sysReduce);
     this.exId = EX[Store.data.prefs.ex] ? Store.data.prefs.ex : "rocas";
@@ -2353,9 +2362,65 @@ const App = {
   },
 
   // ───────── sesión
+  checkpoint() {
+    if (this.screen !== "act" || !this.cur || !this.S) return;
+    const { rng, ...session } = this.S;
+    Store.data.checkpoint = { session, calls: rng.calls(), cur: this.cur,
+      elapsed: Math.max(0, this.now - this.cur.t0 - this.cur.animT) };
+    Store.save();
+    $("resumeRide").hidden = false;
+  },
+  resumeRide() {
+    const saved = Store.data.checkpoint;
+    if (!saved) return;
+    this.S = { ...saved.session, rng: makeRng(saved.session.seed) };
+    for (let i = 0; i < saved.calls; i++) this.S.rng.next();
+    this.cur = saved.cur;
+    this.cur.t0 = this.now - saved.elapsed;
+    this.cur.animT = 0;
+    this.show("act");
+    if (this.cur.solved) this.nextChallenge(false);
+    else this.renderTask();
+  },
+  queueScore() {
+    const s = this.S, rows = s.results;
+    const pending = Store.data.pendingScores ||= {};
+    pending[s.id] = { action: "add", id: s.id, name: s.alias, ex: s.exId, level: s.level,
+      score: rows.reduce((a,r) => a+r.score, 0), first: rows.filter(r => r.firstTry).length,
+      time: Math.round(rows.reduce((a,r) => a+r.time, 0)) };
+    Store.save();
+    this.flushScores();
+  },
+  async flushScores() {
+    if (this.sendingScores || !navigator.onLine) return;
+    this.sendingScores = true;
+    try {
+      const pending = Store.data.pendingScores || {};
+      while (Object.keys(pending).length) {
+        const entry = Object.values(pending)[0];
+        const response = await fetch(RANKING_URL, {method: "POST",
+          headers: {"Content-Type":"text/plain;charset=utf-8"}, body: JSON.stringify(entry)});
+        if (!response.ok || !(await response.json()).ok) break;
+        if (pending[entry.id] === entry) delete pending[entry.id];
+        Store.save();
+      }
+    } catch { /* Reintentar al recuperar conexión o completar otro reto. */ }
+    finally { this.sendingScores = false; }
+  },
   startSession(exId, level) {
+    if (Store.data.checkpoint && !confirm("¿Empezar una partida nueva y sustituir la que puedes continuar?")) return;
+    const cloud = Ranking.url() === RANKING_URL;
+    const id = crypto.randomUUID();
+    let alias = "";
+    if (cloud) {
+      const answer = prompt("Alias para el ranking de la clase", Store.data.prefs.alias || "Jugador-" + id.slice(0,5));
+      if (answer === null) return;
+      alias = Ranking.cleanName(answer);
+      if (alias.length < 2) { this.toast("Usa un alias de al menos dos caracteres."); return; }
+      Store.data.prefs.alias = alias;
+    }
     const seed = this.seedFixed ?? newSeed();
-    this.S = { exId, level, seed, rng: makeRng(seed), idx: 0, results: [], prevEx: null, mission: 1, stop: 0 };
+    this.S = { id, alias, cloud, exId, level, seed, rng: makeRng(seed), idx: 0, results: [], prevEx: null, mission: 1, stop: 0 };
     this.cur = null;
     this.nextChallenge(true);
   },
@@ -2378,6 +2443,7 @@ const App = {
     this.cur = this.makeChallenge(real);
     if (first) this.show("act"); else { Fx.clear(); Music.setScene(EX[real].music); }
     this.renderTask();
+    this.checkpoint();
     if (first) { const lb = $("btnCheck"); lb.focus({ preventScroll: true }); }
   },
   api() {
@@ -2462,6 +2528,8 @@ const App = {
       const res = { ex: c.ex, firstTry: c.attempts === 0 && c.hints === 0 && !c.demo, attempts: c.attempts, hints: c.hints + (c.demo ? 1 : 0), tags: c.tags,
         time: secs, score: scoreChallenge(this.S.level, secs, c.attempts, c.hints, c.demo) };
       this.S.results[this.S.idx] = res;
+      this.checkpoint();
+      if (this.S.cloud) this.queueScore();
       this.say(`${r.msg} (+${res.score} puntos en ${fmtTime(secs)})`, "ok"); Music.cue("success");
       if (c.ex !== "rocas" && c.ex !== "dron") setTimeout(() => confetti([0, 3, 0], 50), 900 * this.motionScale);
       $("btnNext").hidden = false; $("btnNext").textContent = this.S.idx + 1 >= CONFIG.RETOS ? "Ver resultados" : "Siguiente reto";
@@ -2505,6 +2573,7 @@ const App = {
     const S = this.S, R = S.results;
     const first = R.filter(r => r.firstTry).length;
     const total = R.reduce((s, r) => s + r.score, 0), time = R.reduce((s, r) => s + r.time, 0);
+    delete Store.data.checkpoint; $("resumeRide").hidden = true; Store.save();
     Store.setBest(S.exId, S.level, first);
     const bySkill = {};
     for (const r of R) { const k = r.ex; bySkill[k] = bySkill[k] || { n: 0, first: 0, err: 0, help: 0 }; bySkill[k].n++; bySkill[k].first += r.firstTry ? 1 : 0; bySkill[k].err += r.attempts; bySkill[k].help += r.hints; }
@@ -2563,7 +2632,12 @@ const App = {
     });
     box.append(h("h3", {}, `Ranking · ${EX[S.exId].name} · intensidad ${S.level}`),
       h("div", { class: "field" }, h("label", { for: "rkName" }, "Tu alias"), inp, send), status, listEl);
-    load(null);
+    if (S.cloud) {
+      inp.parentElement.hidden = true;
+      Ranking.saveLocal({id:S.id, name:S.alias, ex:S.exId, level:S.level, score:r.total, first:r.first, time:Math.round(r.time)});
+      status.textContent = Store.data.pendingScores?.[S.id] ? "Guardado en este navegador. Sincronización pendiente." : "Puntuación enviada al ranking de la clase.";
+    }
+    load(S.id);
     return box;
   },
   async showRanking() {
